@@ -27,10 +27,10 @@ const KEEP_LABEL = "Don't send"
 const MOVED_TEXT = 'cache-tax: the conversation changed while the question was open, so this was not sent. Send it again.'
 const SEND_LABEL = 'Send anyway'
 
-// Prompts no person sent, so nobody could send them again after a refusal. Every
-// other origin, including sdk, unclassified and the owner's own Slack or channel
-// messages, may carry a person's words and keeps the guard.
-const UNATTENDED = new Set(['task-notification', 'scheduled-trigger', 'peer', 'peer-send-message', 'projects-relay', 'coordinator', 'observer', 'observer-activity'])
+// The guard asks only about a prompt typed in this session's own composer, the one a person can answer a dialog for and
+// send again. Every other origin (task and workflow notices, Monitor events, scheduled and peer prompts, sdk, bridge,
+// channel, unclassified) is sent with its price logged: a refusal there reaches nobody who could resend it.
+const isTyped = (origin: { kind: string }) => origin.kind === 'composer'
 
 const LONG_PROMPT_TOKENS = 100000
 
@@ -958,7 +958,7 @@ export const register: Register = (on, options) => {
         s.guard = 0
         explicitRefuse = false
         await $.store.delete(KEY_GUARD)
-        return { text: 'guard reset to default: ask before cold sends; Headless prompts controls non-interactive SDK sends' }
+        return { text: 'guard reset to default: ask before cold sends of prompts you type' }
       }
       if (words[1] === 'test' && !words[2]) {
         s.testOnce = true
@@ -983,8 +983,8 @@ export const register: Register = (on, options) => {
     await reseat($, s)
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     const now = await $.clock.now()
-    // A prompt no person sent would be dropped by the question nobody answers, so the test waits for one a person sent.
-    if (s.testOnce && !UNATTENDED.has(e.origin.kind)) {
+    // Only a typed prompt can answer the question, so the test waits for one.
+    if (s.testOnce && isTyped(e.origin)) {
       s.testOnce = false
       const model = await $.session.model()
       if (model) s.lastModel = model
@@ -1013,14 +1013,13 @@ export const register: Register = (on, options) => {
     const model = await $.session.model()
     if (model) s.lastModel = model
     tellUnpriced($, s)
-    const unattended = UNATTENDED.has(e.origin.kind)
+    const unattended = !isTyped(e.origin)
     // A model with no price row has no estimate to compare, so the floor never lets it through.
     const usd = coldUsd(s)
     const guard = s.guard
-    const optedIn = guardLoaded && headless && sendHeadless && !explicitRefuse && e.origin.kind === 'sdk' && guard === 0
     const under = guard !== 'warn' && usd != null && usd < guard
-    if (guard === 'warn' || unattended || under || optedIn) {
-      const why = optedIn ? ', since Headless prompts is set to send' : unattended ? `, since this ${e.origin.kind} prompt cannot be sent again` : under ? `, since it is under your ${fmtUsd(guard)} floor` : ''
+    if (guard === 'warn' || unattended || under) {
+      const why = unattended ? `, since this ${e.origin.kind} prompt was not typed in the composer` : under ? `, since it is under your ${fmtUsd(guard)} floor` : ''
       $.ui.log(`${guardText(s, now)} Sending anyway${why}; ${holdNote(s, now, false)}.`)
       s.coldWritePending = true
       return next(e)
@@ -1048,8 +1047,7 @@ export const register: Register = (on, options) => {
     // No dialog to answer (dismissed, or a run with no one to ask): refuse once, the resend pays.
     s.ackedAt = s.lastRequestAt
     if (s.lastResponseAt) await $.store.set(ackedKey(s), s.lastResponseAt)
-    const override = headless && sendHeadless && explicitRefuse && e.origin.kind === 'sdk' ? ' Headless prompts: send is overridden by guard refuse. Use /cache-tax guard default to restore the default.' : ''
-    const reason = `cache-tax: ${guardText(s, now)} Send it again to pay it, and ${holdNote(s, now, true)}. Or /clear and start from a note.${override}`
+    const reason = `cache-tax: ${guardText(s, now)} Send it again to pay it, and ${holdNote(s, now, true)}. Or /clear and start from a note.`
     if (headless) $.ui.log(reason)
     return { drop: reason }
   })
